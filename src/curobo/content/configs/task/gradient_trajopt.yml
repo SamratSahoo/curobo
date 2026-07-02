@@ -90,7 +90,7 @@ cost:
   # Filterbank VAE (tamp-vla/vae/) and MINIMIZE its Mahalanobis distance to the DROID latent
   # cluster -> pull the motion style toward DROID (see cost/vae_manifold_cost.py). This is the
   # DECIDING phase for cuTAMP/tiptop-viz (enable_finetune_trajopt=False), so set the weight HERE.
-  # weight: 0 disables. checkpoint_path falls back to the cost-module default (vae/checkpoints/vae.pt).
+  # weight: 0 disables. checkpoint_path falls back to the cost-module default (vae/checkpoints/vae_full.pt).
   vae_manifold_cfg:
     weight: 0.0
     n_joints: 7

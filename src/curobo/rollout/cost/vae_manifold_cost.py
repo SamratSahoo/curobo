@@ -13,7 +13,7 @@
 # latent SEPARATES DROID from cuTAMP, so cuTAMP segments start far from the DROID mean.)
 #
 # Everything -- encoder weights, channel stats, and DROID latent mean/precision -- is loaded
-# from one self-contained checkpoint: default = tamp-vla/vae/checkpoints/vae.pt, resolved
+# from one self-contained checkpoint: default = tamp-vla/vae/checkpoints/vae_full.pt, resolved
 # relative to this file (override with the VAE_MANIFOLD_CKPT env var). The DROID stats are
 # baked in by vae/train.py::droid_latent_stats.
 #
@@ -34,12 +34,12 @@ from curobo.types.base import TensorDeviceType
 # Local Folder
 from .cost_base import CostBase, CostConfig
 
-# Default checkpoint: tamp-vla/vae/checkpoints/vae.pt, resolved RELATIVE to this file so it
+# Default checkpoint: tamp-vla/vae/checkpoints/vae_full.pt, resolved RELATIVE to this file so it
 # works on any clone of the tamp-vla monorepo (curobo is a submodule at tamp-vla/curobo).
 # .../tamp-vla/curobo/src/curobo/rollout/cost/vae_manifold_cost.py -> parents[5] == tamp-vla.
 _REPO_ROOT = Path(__file__).resolve().parents[5]
 DEFAULT_VAE_MANIFOLD_CKPT = os.environ.get(
-    "VAE_MANIFOLD_CKPT", str(_REPO_ROOT / "vae" / "checkpoints" / "vae.pt")
+    "VAE_MANIFOLD_CKPT", str(_REPO_ROOT / "vae" / "checkpoints" / "vae_full.pt")
 )
 
 # The rate the VAE was trained at (vae/data.py COMMON_RATE); segments are resampled to it.
@@ -110,7 +110,7 @@ def load_vae_manifold(checkpoint_path: str, tensor_args: TensorDeviceType):
     blob = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     if "droid_latent_mean" not in blob:
         raise KeyError(
-            f"{checkpoint_path} has no DROID latent stats; rebuild vae.pt with "
+            f"{checkpoint_path} has no DROID latent stats; rebuild vae_full.pt with "
             "vae/train.py (it bakes them in via droid_latent_stats)."
         )
     ch, d, n_feat = int(blob["ch"]), int(blob["latent"]), int(blob["n_feat"])
