@@ -96,6 +96,18 @@ cost:
     n_joints: 7
     source_dt: 0.15
 
+  # RND novelty cost: encode each segment's joint [q|v|a|j] motion with the DROID-trained Filterbank
+  # VAE (same latent as vae_manifold_cfg) and MAXIMIZE its RND novelty -- push the motion toward what
+  # DROID does NOT cover (the opposite of vae_manifold_cfg). Cost = weight * (-log(novelty)); use_log
+  # tames RND's large dynamic range. This is the DECIDING phase for cuTAMP/tiptop-viz
+  # (enable_finetune_trajopt=False), so set the weight HERE. weight: 0 disables. See
+  # cost/rnd_novelty_cost.py; RND heads default to rnd/checkpoints/rnd_droid.pt.
+  rnd_novelty_cfg:
+    weight: 0.0
+    n_joints: 7
+    source_dt: 0.15
+    use_log: True
+
 
 
 lbfgs:

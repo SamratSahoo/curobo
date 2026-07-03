@@ -24,6 +24,7 @@ from curobo.rollout.cost.pose_cost import PoseCost, PoseCostConfig, PoseCostMetr
 from curobo.rollout.cost.straight_line_cost import StraightLineCost
 from curobo.rollout.cost.uniform_velocity_cost import UniformVelocityCost
 from curobo.rollout.cost.vae_manifold_cost import VaeManifoldCost, VaeManifoldCostConfig
+from curobo.rollout.cost.rnd_novelty_cost import RndNoveltyCost, RndNoveltyCostConfig
 from curobo.rollout.cost.zero_cost import ZeroCost
 from curobo.rollout.dynamics_model.kinematic_model import KinematicModelState
 from curobo.rollout.rollout_base import Goal, RolloutMetrics
@@ -94,6 +95,7 @@ class ArmReacherCostConfig(ArmCostConfig):
     link_pose_cfg: Optional[PoseCostConfig] = None
     uniform_velocity_cfg: Optional[CostConfig] = None
     vae_manifold_cfg: Optional[VaeManifoldCostConfig] = None
+    rnd_novelty_cfg: Optional[RndNoveltyCostConfig] = None
 
     @staticmethod
     def _get_base_keys():
@@ -109,6 +111,7 @@ class ArmReacherCostConfig(ArmCostConfig):
             "link_pose_cfg": PoseCostConfig,
             "uniform_velocity_cfg": CostConfig,
             "vae_manifold_cfg": VaeManifoldCostConfig,
+            "rnd_novelty_cfg": RndNoveltyCostConfig,
         }
         new_k.update(base_k)
         return new_k
@@ -221,6 +224,9 @@ class ArmReacher(ArmBase, ArmReacherConfig):
 
         if self.cost_cfg.vae_manifold_cfg is not None:
             self.vae_manifold_cost = VaeManifoldCost(self.cost_cfg.vae_manifold_cfg)
+
+        if self.cost_cfg.rnd_novelty_cfg is not None:
+            self.rnd_novelty_cost = RndNoveltyCost(self.cost_cfg.rnd_novelty_cfg)
 
         self.z_tensor = torch.tensor(
             0, device=self.tensor_args.device, dtype=self.tensor_args.dtype
@@ -349,6 +355,12 @@ class ArmReacher(ArmBase, ArmReacherConfig):
         ):
             vae_manifold = self.vae_manifold_cost.forward(state_batch.position)
             cost_list.append(vae_manifold)
+        if (
+            self.cost_cfg.rnd_novelty_cfg is not None
+            and self.rnd_novelty_cost.enabled
+        ):
+            rnd_novelty = self.rnd_novelty_cost.forward(state_batch.position)
+            cost_list.append(rnd_novelty)
         with profiler.record_function("cat_sum"):
             if self.sum_horizon:
                 cost = cat_sum_horizon_reacher(cost_list)
