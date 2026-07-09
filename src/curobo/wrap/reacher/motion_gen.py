@@ -69,7 +69,12 @@ from curobo.types.state import JointState
 from curobo.types.tensor import T_BDOF, T_DOF, T_BValue_float
 from curobo.util.logger import log_error, log_info, log_warn
 from curobo.util.tensor_util import tensor_repeat_seeds
-from curobo.util.trajectory import InterpolateType, get_batch_interpolated_trajectory
+from curobo.util.trajectory import (
+    InterpolateType,
+    calculate_traj_steps,
+    get_batch_interpolated_trajectory,
+)
+from curobo.util.warp_interpolation import get_cuda_linear_interpolation
 from curobo.util.warp import init_warp
 from curobo.util_file import (
     get_robot_configs_path,
@@ -1333,28 +1338,60 @@ class MotionGenResult:
             log_error("time_dilation_factor should be less than 1.0")
         if time_dilation_factor == 1.0:
             return
-        if len(self.path_buffer_last_tstep) > 1:
-            log_error("only single result is supported")
+        # Batched (B>1) results retime per-env with the same machinery used at plan time:
+        # scale_by_dt broadcasts new_dt [B,1,1] over the [B,T,dof] optimized plan and
+        # get_batch_interpolated_trajectory re-interpolates every env with its own new dt, so the
+        # historical `len(path_buffer_last_tstep) > 1 -> log_error("only single result is supported")`
+        # restriction was unnecessary; it made plan_batch_env unusable whenever a time_dilation_factor
+        # was set (needed for batched-env datagen).
 
         new_dt = self.optimized_dt * (1.0 / time_dilation_factor)
         if len(self.optimized_plan.shape) == 3:
             new_dt = new_dt.view(-1, 1, 1)
         else:
             new_dt = new_dt.view(-1, 1)
-        self.optimized_plan = self.optimized_plan.scale_by_dt(self.optimized_dt, new_dt)
+        # Reshape the old dt to match new_dt: jit_js_scale computes dt / new_dt, and a raw [B] dt
+        # against a [B,1,1] new_dt would broadcast to [B,1,B] and corrupt the scale for batched
+        # plans (this, not the retiming math, is why the old single-result guard existed).
+        old_dt = self.optimized_dt.view(new_dt.shape)
+        self.optimized_plan = self.optimized_plan.scale_by_dt(old_dt, new_dt)
         self.optimized_dt = new_dt.view(-1)
         if interpolate_trajectory:
             if interpolation_dt is not None:
                 self.interpolation_dt = interpolation_dt
-            self.interpolated_plan, last_tstep, _ = get_batch_interpolated_trajectory(
-                self.optimized_plan,
-                self.optimized_dt,
-                self.interpolation_dt,
-                kind=interpolation_kind,
-                out_traj_state=self.interpolated_plan if not create_interpolation_buffer else None,
-                tensor_args=self.interpolated_plan.tensor_args,
-                optimize_dt=False,
-            )
+            if len(self.optimized_plan.shape) == 3:
+                # Batched result: each env now has its OWN dt, but the interpolation helpers assume
+                # one scalar source dt (get_cuda_linear_interpolation's raw_dt is a scalar kernel
+                # arg). The kernel only uses raw_dt/opt_dt as a derivative rescale, and scale_by_dt
+                # above already retimed the derivatives, so resample each env with scale = 1 and
+                # per-env step counts computed from its own new dt.
+                b, horizon, dof = self.optimized_plan.position.shape
+                traj_steps, steps_max = calculate_traj_steps(
+                    self.optimized_dt, self.interpolation_dt, horizon
+                )
+                out_traj_state = JointState.zeros(
+                    [b, int(steps_max.item()), dof],
+                    self.interpolated_plan.tensor_args,
+                    joint_names=self.optimized_plan.joint_names,
+                )
+                self.interpolated_plan = get_cuda_linear_interpolation(
+                    self.optimized_plan,
+                    traj_steps,
+                    out_traj_state,
+                    torch.ones_like(self.optimized_dt),
+                    1.0,
+                )
+                last_tstep = traj_steps
+            else:
+                self.interpolated_plan, last_tstep, _ = get_batch_interpolated_trajectory(
+                    self.optimized_plan,
+                    self.optimized_dt,
+                    self.interpolation_dt,
+                    kind=interpolation_kind,
+                    out_traj_state=self.interpolated_plan if not create_interpolation_buffer else None,
+                    tensor_args=self.interpolated_plan.tensor_args,
+                    optimize_dt=False,
+                )
             self.path_buffer_last_tstep = [last_tstep[i] for i in range(len(last_tstep))]
             if len(self.optimized_plan.shape) == 2:
                 self.interpolated_plan = self.interpolated_plan.squeeze(0)
