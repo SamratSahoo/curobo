@@ -3188,8 +3188,11 @@ class MotionGen(MotionGenConfig):
             )
             if not valid_query:
                 result = MotionGenResult(
+                    # batch_size is an int (ReacherSolveState.batch_size: int); iterating it raised
+                    # TypeError. This invalid-hold-partial-pose path is only hit by batched constrained
+                    # planning (pose_cost_metric set) when update_pose_cost_metric rejects the query.
                     success=torch.as_tensor(
-                        [False for _ in solve_state.batch_size],
+                        [False] * solve_state.batch_size,
                         device=self.motion_gen.tensor_args.device,
                     ),
                     valid_query=valid_query,
@@ -3299,8 +3302,14 @@ class MotionGen(MotionGenConfig):
         if plan_config.pose_cost_metric is not None:
             self.update_pose_cost_metric(PoseCostMetric.reset_metric())
 
-        if plan_config.time_dilation_factor is not None and torch.count_nonzero(result.success) > 0:
-            result.retime_trajectory(
+        # Retime the RETURNED object. best_result is result.clone() (a SEPARATE object accumulating
+        # successes via copy_idx); retiming `result` here (the upstream code) applied the time
+        # dilation to the discarded per-attempt object, so plan_batch_env silently ignored
+        # time_dilation_factor -- the returned/serialized trajectory kept its undilated timing and
+        # length. The non-batched _plan_attempts retimes+returns the same `result`, which is why only
+        # the batched path was affected. Gate on best_result.success (the accumulated mask).
+        if plan_config.time_dilation_factor is not None and torch.count_nonzero(best_result.success) > 0:
+            best_result.retime_trajectory(
                 plan_config.time_dilation_factor,
                 interpolation_kind=self.finetune_trajopt_solver.interpolation_type,
             )
