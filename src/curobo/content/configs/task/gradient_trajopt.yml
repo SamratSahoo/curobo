@@ -108,6 +108,17 @@ cost:
     source_dt: 0.15
     use_log: True
 
+  # Joint-position density-matching cost: MINIMIZE the 1-D Wasserstein-1 distance between each arm
+  # joint's position marginal over the segment and DROID's (baked from droid_aggregate.npz h1 into
+  # cost/joint_density_ref.npz) -> pull the per-joint density toward DROID. Unlike a per-waypoint
+  # NLL prior it reproduces DROID's SPREAD, not just its mode (see cost/joint_density_cost.py). This
+  # is the DECIDING phase for cuTAMP/tiptop-viz (enable_finetune_trajopt=False), so set the weight
+  # HERE. weight: 0 disables. Matches PER SEGMENT, so keep the weight MODEST (see scripts/sweep_spec.py).
+  joint_density_cfg:
+    weight: 0.0
+    n_joints: 7
+    huber_delta: 0.05
+
 
 
 lbfgs:

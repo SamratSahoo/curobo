@@ -90,6 +90,13 @@ cost:
     n_joints: 7
     source_dt: 0.15
 
+  # Joint-position density-matching cost (see cost/joint_density_cost.py). weight: 0.0 keeps it
+  # disabled. The DECIDING phase for cuTAMP is gradient_trajopt.yml, so set the weight there.
+  joint_density_cfg:
+    weight: 0.0
+    n_joints: 7
+    huber_delta: 0.05
+
 
 
 

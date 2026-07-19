@@ -25,6 +25,7 @@ from curobo.rollout.cost.straight_line_cost import StraightLineCost
 from curobo.rollout.cost.uniform_velocity_cost import UniformVelocityCost
 from curobo.rollout.cost.vae_manifold_cost import VaeManifoldCost, VaeManifoldCostConfig
 from curobo.rollout.cost.rnd_novelty_cost import RndNoveltyCost, RndNoveltyCostConfig
+from curobo.rollout.cost.joint_density_cost import JointDensityCost, JointDensityCostConfig
 from curobo.rollout.cost.zero_cost import ZeroCost
 from curobo.rollout.dynamics_model.kinematic_model import KinematicModelState
 from curobo.rollout.rollout_base import Goal, RolloutMetrics
@@ -96,6 +97,7 @@ class ArmReacherCostConfig(ArmCostConfig):
     uniform_velocity_cfg: Optional[CostConfig] = None
     vae_manifold_cfg: Optional[VaeManifoldCostConfig] = None
     rnd_novelty_cfg: Optional[RndNoveltyCostConfig] = None
+    joint_density_cfg: Optional[JointDensityCostConfig] = None
 
     @staticmethod
     def _get_base_keys():
@@ -112,6 +114,7 @@ class ArmReacherCostConfig(ArmCostConfig):
             "uniform_velocity_cfg": CostConfig,
             "vae_manifold_cfg": VaeManifoldCostConfig,
             "rnd_novelty_cfg": RndNoveltyCostConfig,
+            "joint_density_cfg": JointDensityCostConfig,
         }
         new_k.update(base_k)
         return new_k
@@ -227,6 +230,9 @@ class ArmReacher(ArmBase, ArmReacherConfig):
 
         if self.cost_cfg.rnd_novelty_cfg is not None:
             self.rnd_novelty_cost = RndNoveltyCost(self.cost_cfg.rnd_novelty_cfg)
+
+        if self.cost_cfg.joint_density_cfg is not None:
+            self.joint_density_cost = JointDensityCost(self.cost_cfg.joint_density_cfg)
 
         self.z_tensor = torch.tensor(
             0, device=self.tensor_args.device, dtype=self.tensor_args.dtype
@@ -361,6 +367,12 @@ class ArmReacher(ArmBase, ArmReacherConfig):
         ):
             rnd_novelty = self.rnd_novelty_cost.forward(state_batch.position)
             cost_list.append(rnd_novelty)
+        if (
+            self.cost_cfg.joint_density_cfg is not None
+            and self.joint_density_cost.enabled
+        ):
+            joint_density = self.joint_density_cost.forward(state_batch.position)
+            cost_list.append(joint_density)
         with profiler.record_function("cat_sum"):
             if self.sum_horizon:
                 cost = cat_sum_horizon_reacher(cost_list)
