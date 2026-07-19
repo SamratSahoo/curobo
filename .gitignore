@@ -160,6 +160,7 @@ experiments/
 *.qdrep
 *.sql*
 *.npz
+!joint_density_ref.npz
 /examples/*.stl
 
 *Flymake log*
