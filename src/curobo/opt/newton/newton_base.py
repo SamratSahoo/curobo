@@ -111,6 +111,24 @@ class NewtonOptBase(Optimizer, NewtonOptConfig):
             ).unsqueeze(0)
             self._temporal_mat += eye_mat
         self.rollout_fn.sum_horizon = True
+        # Extra action rows this solver owns beyond the dynamics model's (the VAE retiming duration
+        # knots -- see ArmBase.enable_time_variables). Everything else in this class is layout
+        # agnostic: bounds, trust-region caps, line-search scales and the LBFGS history buffers are
+        # all flat length-d_opt vectors applied elementwise, and the CUDA line-search / update-best /
+        # fused-LBFGS kernels all take d_opt as a runtime argument. Only the two sites below care.
+        self._n_time_rows = getattr(self.rollout_fn, "_n_time_rows", 0)
+        self._joint_action_horizon = self.action_horizon - self._n_time_rows
+
+    def _widen_seed(self, q: torch.Tensor) -> torch.Tensor:
+        """Append zero duration-knot rows to a seed that was produced without them.
+
+        The preceding MPPI stage runs on its own rollout (built from particle_trajopt.yml), which has
+        no time rows, so its output is one row block short of this solver's decision vector. Zero
+        knots are the uniform clock, i.e. the seed keeps exactly the timing it came in with."""
+        if self._n_time_rows == 0 or q.dim() != 3 or q.shape[1] >= self.action_horizon:
+            return q
+        pad = q.new_zeros(q.shape[0], self.action_horizon - q.shape[1], q.shape[2])
+        return torch.cat([q, pad], dim=1)
 
     def reset_cuda_graph(self):
         if self.cu_opt_graph is not None:
@@ -132,6 +150,7 @@ class NewtonOptBase(Optimizer, NewtonOptConfig):
         return True
 
     def _optimize(self, q: T_BHDOF_float, shift_steps=0, n_iters=None):
+        q = self._widen_seed(q)
         with profiler.record_function("newton_base/shift"):
             self._shift(shift_steps)
         # reshape q:
@@ -418,7 +437,10 @@ class NewtonOptBase(Optimizer, NewtonOptConfig):
         if self.step_scale != 0.0 and self.step_scale != 1.0:
             step_direction = self.scale_step_direction(step_direction)
         if self.fix_terminal_action and self.action_horizon > 1:
-            step_direction[..., (self.action_horizon - 1) * self.d_action :] = 0.0
+            # the terminal WAYPOINT is frozen; the duration knots that follow it are not. With no
+            # time rows this is the same open-ended slice cuRobo ships (jah * d_action == d_opt).
+            jah = self._joint_action_horizon
+            step_direction[..., (jah - 1) * self.d_action : jah * self.d_action] = 0.0
         if self.line_search_type == LineSearchType.GREEDY:
             best_x, best_c, best_grad = self._greedy_line_search(x, step_direction)
         elif self.line_search_type == LineSearchType.ARMIJO:
@@ -430,7 +452,8 @@ class NewtonOptBase(Optimizer, NewtonOptConfig):
         ]:
             best_x, best_c, best_grad = self._wolfe_line_search(x, step_direction)
         if self.fix_terminal_action and self.action_horizon > 1:
-            best_grad[..., (self.action_horizon - 1) * self.d_action :] = 0.0
+            jah = self._joint_action_horizon
+            best_grad[..., (jah - 1) * self.d_action : jah * self.d_action] = 0.0
         return best_x, best_c, best_grad
 
     def check_convergence(self, cost):
