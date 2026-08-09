@@ -29,7 +29,7 @@ from __future__ import annotations
 # Standard Library
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 # Third Party
@@ -1323,6 +1323,41 @@ class TrajOptSolver(TrajOptSolverConfig):
                 "time-optimal retiming (optimize_dt) is disabled so the optimized clock is emitted "
                 "verbatim."
             )
+        # ...and the evaluator's dt ceiling has to move with it. TrajEvaluator rejects any
+        # trajectory whose emitted dt exceeds max_dt (evaluate_interpolated_smootheness), and max_dt
+        # is maximum_trajectory_dt -- which MotionGenConfig defaults to 0.15 and then also hands to
+        # trajopt_dt, so the ceiling and the nominal clock are the same number by construction (and
+        # gradient_trajopt.yml's base_dt is 0.15 too). interval_durations rails each interval
+        # at nominal_dt * exp(+-retime_scale), so the retiming is free to make a segment up to
+        # exp(retime_scale) SLOWER than nominal, and every such segment was being marked failed. With
+        # enable_finetune_trajopt=False (how cuTAMP plans) MotionGen never assigns a status on that
+        # path, so it surfaced as "Failed to motion plan ... Status: None" on every particle.
+        #
+        # That gate is cuRobo's "my own dt optimizer railed out" signal; a slower-than-nominal
+        # trajectory is not an unsafe one. What still keeps the emitted clock EXECUTABLE is
+        # compute_smoothness_opt_dt -- same evaluator call, unchanged -- plus the cost's own
+        # warp_limit_penalty. So raise the ceiling to the top of the rail the retiming can produce,
+        # and no further.
+        rail_dt = float(cost.source_dt) * math.exp(float(cost.retime_scale))
+        if float(self.traj_evaluator_config.max_dt) < rail_dt:
+            max_dt = torch.as_tensor(
+                rail_dt,
+                device=self.traj_evaluator_config.max_dt.device,
+                dtype=self.traj_evaluator_config.max_dt.dtype,
+            )
+            log_info(
+                "VAE retiming active: raising TrajEvaluator max_dt from "
+                f"{float(self.traj_evaluator_config.max_dt):.4f} to {rail_dt:.4f} "
+                "(source_dt * exp(retime_scale)) so a retimed-slower segment is not rejected."
+            )
+            # Replaced, not mutated: MotionGenConfig builds ONE TrajEvaluatorConfig and hands the
+            # same object to the trajopt, js_trajopt and finetune solvers, so an in-place write here
+            # would raise the ceiling for the finetune solver too -- which has no retiming (it loads
+            # finetune_trajopt.yml) and still wants the stock gate. The TrajEvaluator instance IS
+            # per-solver (each one constructs its own), so that one is safe to set.
+            self.traj_evaluator_config = replace(self.traj_evaluator_config, max_dt=max_dt)
+            if self.traj_evaluator is not None:
+                self.traj_evaluator.max_dt = max_dt
         return cost
 
     @profiler.record_function("trajopt/vae_retiming")
