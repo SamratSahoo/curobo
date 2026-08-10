@@ -114,6 +114,43 @@ class _FilterbankVAE(nn.Module):
     def encode_mu(self, x, m):
         return self.to_lat(self._embed(x, m)).chunk(2, dim=1)[0]   # latent mean only
 
+    def encode_mu_masked(self, x, m):
+        """encode_mu on a zero-padded window, made EXACTLY equal to encoding the prefix alone.
+
+        ``_embed`` is already prefix-exact for the filterbank branch: it is a single conv layer, so
+        input zeros past the mask present the same view as the conv's own zero padding does at the
+        end of an unpadded sequence. The strided branch is not, because a conv over zeros emits its
+        BIAS (then BatchNorm, then GELU) -- a nonzero constant -- where the unpadded forward sees
+        true zeros, and layers 2-3 then mix that leakage back into the valid region. Re-zeroing the
+        activations outside the (subsampled) mask after every strided layer restores equality.
+
+        This is what makes a duration a differentiable variable rather than a sample COUNT: a soft
+        mask gives a continuous effective length, and a batch of DIFFERENT durations can share one
+        padded forward pass without the padding changing anyone's score.
+
+        x: [B, C, T] standardized features, zero beyond the mask. m: [B, 1, T], soft mask in [0, 1].
+        """
+        fbp = []
+        for b, bn in zip(self.fb, self.fbn):
+            mean, std = _masked_mean_std(bn(b(x)).abs(), m)
+            fbp += [mean, std]
+
+        h, mh = x, m
+        for mod in self.t:
+            h = mod(h)
+            if isinstance(mod, nn.Conv1d):
+                mh = mh[:, :, :: mod.stride[0]][:, :, : h.shape[-1]]
+                if mh.shape[-1] < h.shape[-1]:
+                    mh = F.pad(mh, (0, h.shape[-1] - mh.shape[-1]))
+            h = h * mh
+
+        mean, std = _masked_mean_std(h, mh)
+        # Hard + detached inside the max: a soft mask here would push a 1e9 gradient through
+        # whichever frame happens to be the argmax.
+        hard = (mh > 0.5).to(h.dtype).detach()
+        mx = (h + (hard - 1.0) * 1e9).amax(-1)
+        return self.to_lat(self.fc(torch.cat(fbp + [torch.cat([mean, std, mx], 1)], 1))).chunk(2, dim=1)[0]
+
 
 # --------------------------------------------------------------------------- #
 # checkpoint loading (cached per (path, device, dtype))                        #
