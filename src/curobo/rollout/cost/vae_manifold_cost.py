@@ -189,6 +189,22 @@ def load_vae_manifold(checkpoint_path: str, tensor_args: TensorDeviceType):
         "droid_mean": _t(blob["droid_latent_mean"], (1, d)),
         "droid_prec": _t(blob["droid_latent_precision"], (d, d)),
     }
+    if "cond_coef" in blob and "cond_precision" in blob:
+        # Geometry-conditioned reference: z ~ N([c, 1] @ cond_coef, inv(cond_precision)), with
+        # c = path_descriptor(q). Written by vae/train_stroke_style.py and vae/bake_conditional.py.
+        # Loaded whenever present but only USED when the cost's `conditional` flag is set, so a
+        # checkpoint carrying it scores identically to before by default.
+        pack["cond_coef"] = _t(blob["cond_coef"])
+        pack["cond_prec"] = _t(blob["cond_precision"], (d, d))
+        if tuple(pack["cond_coef"].shape) != (4, d):
+            raise ValueError(
+                f"cond_coef must be (4, {d}) -- 3 path_descriptor terms plus an intercept -- but is "
+                f"{tuple(pack['cond_coef'].shape)} in {checkpoint_path}"
+            )
+    if "maha2_droid_quantiles" in blob:
+        # Inverse CDF of DROID's own maha^2, so a consumer can TARGET the distribution rather than
+        # minimize toward its centroid. Present only on stroke-recalibrated checkpoints.
+        pack["maha2_droid_quantiles"] = np.asarray(blob["maha2_droid_quantiles"], dtype=np.float64)
     _PACK_CACHE[key] = pack
     return pack
 
@@ -211,7 +227,38 @@ def _grad_time(x: torch.Tensor, h) -> torch.Tensor:
     return torch.cat([first, interior, last], dim=1)
 
 
-def interval_durations(theta: torch.Tensor, nominal_dt: float, scale: float) -> torch.Tensor:
+#: How the free knots become positive per-interval durations. Both are in use; see
+#: ``interval_durations`` for what each buys.
+RETIME_PARAMS = ("rail", "softplus")
+
+
+def _inv_softplus(x: float) -> float:
+    """c such that softplus(c) == x. Anchors theta == 0 to the nominal timestep."""
+    return float(np.log(np.expm1(max(x, 1e-8))))
+
+
+def max_interval_dt(nominal_dt: float, scale: float, bound: float,
+                    param: str = "rail") -> float:
+    """Largest per-interval dt the retiming can emit, given the optimizer's box on the knots.
+
+    TrajOptSolver needs this to raise the trajectory evaluator's dt ceiling: the evaluator rejects
+    any trajectory whose emitted dt exceeds max_dt, and a retimed-SLOWER segment is not an unsafe
+    one. Each parameterization bounds differently, so the ceiling cannot be hardcoded to the rail's
+    ``nominal_dt * exp(scale)``:
+
+    * rail     -- tanh saturates, so the bound is analytic and the box is irrelevant.
+    * softplus -- unbounded in theta, so the bound comes entirely from the optimizer's box
+                  (newton_base.TIME_VAR_BOUND). That box is what keeps the clock finite here.
+    """
+    if param == "rail":
+        return float(nominal_dt) * float(np.exp(scale))
+    if param == "softplus":
+        return float(np.log1p(np.exp(bound + _inv_softplus(nominal_dt))))
+    raise ValueError(f"retime_param must be one of {RETIME_PARAMS} (got {param!r})")
+
+
+def interval_durations(theta: torch.Tensor, nominal_dt: float, scale: float,
+                       param: str = "rail") -> torch.Tensor:
     """[B, H-1] free knots -> [B, H-1] strictly positive per-interval durations.
 
         d_i = nominal_dt * exp(scale * tanh(theta_i))
@@ -222,12 +269,29 @@ def interval_durations(theta: torch.Tensor, nominal_dt: float, scale: float) -> 
     (6.18 s -> 435, 2.06 s -> 27), so a parameterization that pins the total (an earlier softmax
     version of this function did) throws away the largest single lever the cost has.
 
-    ``theta == 0`` reproduces the uniform nominal clock exactly. ``tanh`` is a structural rail
-    rather than a penalty: for ANY theta the optimizer proposes, each interval stays within
-    exp(+-scale) of nominal -- so D stays in [D_nom/exp(scale), D_nom*exp(scale)] and the
-    longest/shortest interval ratio is bounded by exp(2*scale). The LBFGS box bounds cannot do this
-    (they are per-JOINT-COLUMN and shared by every action row)."""
-    return nominal_dt * torch.exp(scale * torch.tanh(theta))
+    Both parameterizations put ``theta == 0`` at the uniform nominal clock, so a zero-initialized
+    solve starts from the unwarped trajectory either way.
+
+    ``rail`` (d = nominal_dt * exp(scale * tanh(theta))) makes the bound structural rather than a
+    penalty: for ANY theta, each interval stays within exp(+-scale) of nominal, so D stays in
+    [D_nom/exp(scale), D_nom*exp(scale)] and the longest/shortest interval ratio is bounded by
+    exp(2*scale). ``scale`` is then a real knob on the reachable pace range -- which matters,
+    because at its old default of 1.1 the floor sat at 1.55 s while 52% of real cuRobo legs want a
+    shorter duration than that, and every one of them was pinned.
+
+    ``softplus`` (d = softplus(theta + c), c chosen so softplus(c) == nominal_dt) drops the rail
+    entirely: one op, no scale hyperparameter. Ablated against the rail on 45 legs it is
+    indistinguishable on the duration-vs-arc law (+0.464 against +0.477, DROID's own is 0.561) and
+    on the achieved score, with slightly lower clock chatter. What it gives up is that the bound is
+    no longer structural -- it comes from the optimizer's box on these rows
+    (newton_base.TIME_VAR_BOUND), so ``scale`` is inert and the reachable range is fixed rather than
+    tunable. It also starves intervals somewhat harder (shortest interval 0.227 frames against
+    0.314), which is what the smoothness and limit guards are there to catch."""
+    if param == "rail":
+        return nominal_dt * torch.exp(scale * torch.tanh(theta))
+    if param == "softplus":
+        return F.softplus(theta + _inv_softplus(nominal_dt))
+    raise ValueError(f"retime_param must be one of {RETIME_PARAMS} (got {param!r})")
 
 
 def _resample_at(q: torch.Tensor, tau: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
@@ -255,6 +319,7 @@ def warp_positions(
     nominal_dt: float,
     scale: float,
     n_out: Optional[int] = None,
+    param: str = "rail",
 ):
     """Read ``position`` [B, H, J] off the per-interval clock ``theta`` defines, sampled uniformly.
 
@@ -265,13 +330,39 @@ def warp_positions(
     kernel, cuTAMP's plan step, the executor and the LeRobot export -- carries one scalar dt per
     trajectory, so the SHAPE of the clock has to live in the position samples. Its overall SCALE
     does survive as a scalar, and TrajOptSolver emits it as the trajectory's dt."""
-    d = interval_durations(theta, nominal_dt, scale)
+    d = interval_durations(theta, nominal_dt, scale, param)
     tau = F.pad(torch.cumsum(d, dim=-1), (1, 0))                             # [B, H]
     total = tau[:, -1]                                                       # [B]
     n = position.shape[1] if n_out is None else n_out
     frac = torch.linspace(0.0, 1.0, n, device=position.device, dtype=position.dtype)
     t = frac.unsqueeze(0) * total.unsqueeze(-1)                              # [B, n]
     return _resample_at(position, tau, t), d, total
+
+
+def path_descriptor(q: torch.Tensor) -> torch.Tensor:
+    """[B, T, J] joint path -> [B, 3] = (log arc length, log chord, log tortuosity).
+
+    The conditioning variable of the CONDITIONAL reference. Three properties make it the right one:
+
+    * It is a function of the WAYPOINTS only -- no clock. If duration could leak in, the reference
+      could satisfy itself by explaining the clock with the clock, and the cost would stop
+      constraining timing at all.
+    * It is differentiable in the waypoints, so trajopt still gets a geometry gradient.
+    * It is what DROID's own pace law is expressed in: measured over 343,523 human strokes, duration
+      scales as arc^0.56 (corr 0.79), and arc length alone explains 63% of the log-duration variance.
+      A reference conditioned on it therefore has no fixed preferred duration -- which is exactly the
+      failure of the unconditional cluster, whose preferred duration moves only 1.3x across a 28x
+      spread in path length.
+
+    Curvature is deliberately NOT included even though the reference can be fit with it: it is
+    defined on a fixed arc-length STEP, so its sample count varies per segment, which cannot be
+    batched at a single tensor shape across trajopt particles. Measured, dropping it changes neither
+    separation nor timing (see vae/compare_densities.py, the ``_nc`` rows).
+    """
+    step = torch.linalg.norm(q[:, 1:] - q[:, :-1], dim=-1).sum(dim=-1).clamp(min=1e-6)
+    chord = torch.linalg.norm(q[:, -1] - q[:, 0], dim=-1).clamp(min=1e-6)
+    log_arc, log_chord = torch.log(step), torch.log(chord)
+    return torch.stack([log_arc, log_chord, log_arc - log_chord], dim=-1)
 
 
 def positions_to_input(
@@ -281,6 +372,8 @@ def positions_to_input(
     *,
     theta: Optional[torch.Tensor] = None,
     retime_scale: float = 0.7,
+    retime_param: str = "rail",
+    return_positions: bool = False,
 ):
     """[B, H, >=n_joints] joint positions -> ([B, 28, n2] standardized series, [B, 1, n2] mask).
 
@@ -318,7 +411,8 @@ def positions_to_input(
                 f"VAE-manifold retiming expects one duration knot per waypoint interval "
                 f"({H - 1} for horizon {H}) but got theta with {theta.shape[-1]}"
             )
-        q, _, total = warp_positions(q, theta, float(source_dt), retime_scale, n_out=n2)
+        q, _, total = warp_positions(q, theta, float(source_dt), retime_scale,
+                                     n_out=n2, param=retime_param)
         h = (total / (n2 - 1)).view(B, 1, 1)
     v = _grad_time(q, h)
     a = _grad_time(v, h)
@@ -327,7 +421,7 @@ def positions_to_input(
     feats = (feats - pack["chan_mu"]) / pack["chan_sd"]
     x = feats.transpose(1, 2).contiguous()                  # [B, 28, n2]
     mask = torch.ones(B, 1, n2, device=x.device, dtype=x.dtype)
-    return x, mask
+    return (x, mask, q) if return_positions else (x, mask)
 
 
 def segment_maha2(
@@ -337,14 +431,42 @@ def segment_maha2(
     *,
     theta: Optional[torch.Tensor] = None,
     retime_scale: float = 0.7,
+    retime_param: str = "rail",
+    conditional: bool = False,
 ) -> torch.Tensor:
-    """Squared Mahalanobis distance of each segment's latent to the DROID cluster -> [B]."""
-    x, mask = positions_to_input(
-        position, source_dt, pack, theta=theta, retime_scale=retime_scale
+    """Squared Mahalanobis distance of each segment's latent to the DROID reference -> [B].
+
+    ``conditional`` swaps the reference from one fixed cluster mean to a mean predicted from the
+    segment's own path geometry, ``mu(c) = [c, 1] @ cond_coef`` with ``c = path_descriptor(q)``.
+
+    That swap is what decouples the cost from a single preferred duration. Against the fixed mean,
+    the duration minimizing the cost barely moves with how far the segment travels -- so every leg is
+    pulled toward the calibration length regardless of distance. Against ``mu(c)`` the target moves
+    with arc length, and the emitted timing follows DROID's own law: measured end-to-end on
+    unoptimized cuTAMP, the duration-vs-arc exponent comes out at 0.579-0.590 against DROID's 0.561,
+    and the median duration error against that law falls from 1.98x (raw) / 1.29x (fixed mean) to
+    1.23x.
+
+    The descriptor is taken on the RESAMPLED 15 Hz path, not the trajopt waypoints: polyline arc
+    length depends on sampling density, and the reference was fit on 15 Hz DROID strokes.
+    """
+    x, mask, q = positions_to_input(
+        position, source_dt, pack, theta=theta, retime_scale=retime_scale,
+        retime_param=retime_param, return_positions=True,
     )
     mu = pack["model"].encode_mu(x, mask)
-    dz = mu - pack["droid_mean"]
-    return torch.einsum("ni,ij,nj->n", dz, pack["droid_prec"], dz)
+    if not conditional:
+        dz = mu - pack["droid_mean"]
+        return torch.einsum("ni,ij,nj->n", dz, pack["droid_prec"], dz)
+    if "cond_coef" not in pack:
+        raise KeyError(
+            "conditional VAE-manifold scoring needs 'cond_coef' / 'cond_precision' in the "
+            "checkpoint; bake them with vae/bake_conditional.py (or train with "
+            "vae/train_stroke_style.py, which writes them)."
+        )
+    c = path_descriptor(q)
+    dz = mu - torch.cat([c, torch.ones_like(c[:, :1])], dim=-1) @ pack["cond_coef"]
+    return torch.einsum("ni,ij,nj->n", dz, pack["cond_prec"], dz)
 
 
 def warp_limit_penalty(
@@ -371,17 +493,21 @@ def warp_limit_penalty(
     return (over_v ** 2).sum(dim=(1, 2)) + (over_a ** 2).sum(dim=(1, 2))
 
 
-def warp_smoothness_penalty(theta: torch.Tensor, scale: float) -> torch.Tensor:
+def warp_smoothness_penalty(durations: torch.Tensor) -> torch.Tensor:
     """Mean squared second difference of the log interval durations -> [B].
 
     One free knot per interval is exactly what was asked for, and it is also enough freedom to
     express per-sample chatter -- a sawtooth clock that inflates the jerk channel the encoder
     weights most without producing motion any human made. This is the term that makes the warp a
     band-limited redistribution of time rather than a dither; ``retime_smooth_weight`` sets how
-    hard. Computed on the log durations, whose constant term (log nominal_dt) second-differences
-    away -- so this penalizes only the SHAPE of the clock and is blind to the overall speed, which
-    is exactly the split we want: chatter is penalized, going uniformly faster is not."""
-    log_d = scale * torch.tanh(theta)
+    hard. Ablated on 45 real legs: removing it raises the measured chatter 7x (0.017 -> 0.126) and
+    buys nothing back on the duration-vs-arc law, so it is the guard that is doing real work.
+
+    Takes DURATIONS rather than the raw knots, so it means the same thing under every
+    parameterization -- the rail's own ``scale * tanh(theta)`` is just log(d/nominal_dt), and the
+    constant second-differences away. That is also what keeps the term blind to overall speed:
+    chatter is penalized, going uniformly faster is not."""
+    log_d = torch.log(durations.clamp(min=1e-9))
     d2 = log_d[:, 2:] - 2.0 * log_d[:, 1:-1] + log_d[:, :-2]
     return (d2 ** 2).mean(dim=-1)
 
@@ -400,18 +526,34 @@ class VaeManifoldCostConfig(CostConfig):
     # jointly with the waypoints. ArmReacher carries the knots as extra rows of the action tensor
     # and TrajOptSolver emits the resulting non-uniform clock instead of its own retiming.
     retiming: bool = False
+    # Score against a reference CONDITIONED on the segment's own path geometry instead of one fixed
+    # DROID cluster mean (see segment_maha2). Requires cond_coef / cond_precision in the checkpoint.
+    #
+    # This is the knob that stops the cost imposing one duration on everything. With the fixed mean
+    # the preferred duration is nearly invariant to how far the segment travels -- measured, it moves
+    # 1.3x across a 28x spread of path length on real cuRobo legs, so short legs crawl and long legs
+    # sprint. Conditioned, the emitted timing follows DROID's own duration-vs-distance law.
+    conditional: bool = False
     # Rail on the clock: every interval stays within exp(+-retime_scale) of the nominal source_dt,
     # so the segment's total duration stays in [D/exp(s), D*exp(s)] and the longest/shortest
     # interval ratio is bounded by exp(2s). 1.1 -> duration free over [0.33x, 3.0x] nominal, which
     # covers the tiptop TDF sweep's measured optimum (~2.1 s against a 4.65 s nominal, i.e. 0.44x)
     # with margin on both sides.
     retime_scale: float = 1.1
+    # How the knots map to durations: "rail" (structural bound, retime_scale is a live knob) or
+    # "softplus" (simpler, one op, no scale hyperparameter -- retime_scale becomes inert and the
+    # range comes from the optimizer's box instead). See interval_durations for the ablation.
+    retime_param: str = "rail"
     # Weights of the two guard terms, RELATIVE to maha^2 (the whole bracket is multiplied by
     # `weight`, so sweeping vae_manifold_weight keeps their balance).
     retime_smooth_weight: float = 10.0
     retime_limit_weight: float = 500.0
 
     def __post_init__(self):
+        if self.retime_param not in RETIME_PARAMS:
+            raise ValueError(
+                f"retime_param must be one of {RETIME_PARAMS} (got {self.retime_param!r})"
+            )
         return super().__post_init__()
 
 
@@ -463,12 +605,15 @@ class VaeManifoldCost(CostBase, VaeManifoldCostConfig):
         if not self.retiming:
             theta = None
         seg = segment_maha2(
-            position, self.source_dt, pack, theta=theta, retime_scale=self.retime_scale
+            position, self.source_dt, pack, theta=theta, retime_scale=self.retime_scale,
+            retime_param=self.retime_param, conditional=self.conditional,
         )  # [batch]
         if theta is not None:
             J = pack["n_joints"]
-            durations = interval_durations(theta, float(self.source_dt), self.retime_scale)
-            seg = seg + self.retime_smooth_weight * warp_smoothness_penalty(theta, self.retime_scale)
+            durations = interval_durations(
+                theta, float(self.source_dt), self.retime_scale, self.retime_param
+            )
+            seg = seg + self.retime_smooth_weight * warp_smoothness_penalty(durations)
             if self._max_vel is not None:
                 seg = seg + self.retime_limit_weight * warp_limit_penalty(
                     position[..., :J], durations, self._max_vel, self._max_acc

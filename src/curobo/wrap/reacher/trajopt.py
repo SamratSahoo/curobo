@@ -47,7 +47,7 @@ from curobo.opt.particle.parallel_es import ParallelES, ParallelESConfig
 from curobo.opt.particle.parallel_mppi import ParallelMPPI, ParallelMPPIConfig
 from curobo.rollout.arm_reacher import ArmReacher, ArmReacherConfig
 from curobo.rollout.cost.pose_cost import PoseCostMetric
-from curobo.rollout.cost.vae_manifold_cost import warp_positions
+from curobo.rollout.cost.vae_manifold_cost import max_interval_dt, warp_positions
 from curobo.rollout.dynamics_model.integration_utils import interpolate_kernel
 from curobo.rollout.rollout_base import Goal, RolloutBase, RolloutMetrics
 from curobo.types.base import TensorDeviceType
@@ -1338,7 +1338,15 @@ class TrajOptSolver(TrajOptSolverConfig):
         # compute_smoothness_opt_dt -- same evaluator call, unchanged -- plus the cost's own
         # warp_limit_penalty. So raise the ceiling to the top of the rail the retiming can produce,
         # and no further.
-        rail_dt = float(cost.source_dt) * math.exp(float(cost.retime_scale))
+        # Not source_dt * exp(retime_scale): that is the RAIL's bound, and it is wrong for any
+        # other parameterization -- softplus is unbounded in theta and takes its ceiling from the
+        # optimizer's box on these rows instead. max_interval_dt owns that per-parameterization.
+        from curobo.opt.newton.newton_base import TIME_VAR_BOUND
+
+        rail_dt = max_interval_dt(
+            float(cost.source_dt), float(cost.retime_scale), TIME_VAR_BOUND,
+            getattr(cost, "retime_param", "rail"),
+        )
         if float(self.traj_evaluator_config.max_dt) < rail_dt:
             max_dt = torch.as_tensor(
                 rail_dt,
@@ -1348,7 +1356,8 @@ class TrajOptSolver(TrajOptSolverConfig):
             log_info(
                 "VAE retiming active: raising TrajEvaluator max_dt from "
                 f"{float(self.traj_evaluator_config.max_dt):.4f} to {rail_dt:.4f} "
-                "(source_dt * exp(retime_scale)) so a retimed-slower segment is not rejected."
+                f"(largest interval dt the {getattr(cost, 'retime_param', 'rail')} clock can emit) "
+                "so a retimed-slower segment is not rejected."
             )
             # Replaced, not mutated: MotionGenConfig builds ONE TrajEvaluatorConfig and hands the
             # same object to the trajopt, js_trajopt and finetune solvers, so an in-place write here
@@ -1390,7 +1399,8 @@ class TrajOptSolver(TrajOptSolverConfig):
                 )
                 return
             warped, _, total = warp_positions(
-                pos, theta.detach(), float(cost.source_dt), cost.retime_scale
+                pos, theta.detach(), float(cost.source_dt), cost.retime_scale,
+                param=getattr(cost, "retime_param", "rail"),
             )
             # The clock's SHAPE is now baked into `warped`; its SCALE is the emitted dt. Derivatives
             # are rebuilt at the solver dt and converted by the existing scale_by_dt(solver_dt,
