@@ -129,6 +129,22 @@ cost:
     n_joints: 7
     huber_delta: 0.05
 
+  # End-effector POSE manifold cost: reduce the segment's ee_link pose path to an arc-length
+  # fingerprint (canonical-frame position + tool z/x axes -- see vae_ee/features.py), encode it with
+  # the DROID-trained vae_ee VAE, and MINIMIZE its Mahalanobis distance to the DROID latent cluster.
+  # Pulls both the Cartesian SHAPE of the path and the WRIST ORIENTATION along it toward human
+  # teleop. Being arc-length parameterized it is timing-blind, which is what makes it complementary
+  # to vae_manifold_cfg (that one is ~184x more sensitive to timing than to geometry) rather than a
+  # competitor -- running both is the intended configuration. This is the DECIDING phase for
+  # cuTAMP/tiptop-viz (enable_finetune_trajopt=False), so set the weight HERE. weight: 0 disables.
+  # `slack` charges nothing until the segment is worse than a typical DROID stroke, so the optimizer
+  # stops at the manifold instead of collapsing every segment onto the cluster centre.
+  # See cost/ee_manifold_cost.py; checkpoint defaults to vae_ee/checkpoints/vae_ee.pt.
+  ee_manifold_cfg:
+    weight: 0.0
+    slack: True
+    slack_scale: 1.0
+
 
 
 lbfgs:
