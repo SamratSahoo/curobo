@@ -14,12 +14,27 @@
 # The two costs are complementary, not redundant: vae_manifold owns WHEN the arm moves, this owns
 # WHERE it goes and HOW the wrist is posed. Running both is the intended configuration.
 #
-# The score is the squared Mahalanobis distance of the segment's fingerprint latent to the DROID
-# latent cluster, exactly as in vae_manifold_cost. MINIMIZING it pulls the segment onto the human
-# pose manifold. The encoder is trained with a separation hinge against planner trajectories (see
-# vae_ee/train.py), so planner segments start far from the DROID mean and the gradient has somewhere
-# to go. Without that term a VAE trained on DROID alone puts planner segments at maha^2 6.9 against
-# DROID's own 8.6 -- inside the human cluster, leaving this cost nothing to pull on.
+# The score is a squared Mahalanobis distance to the DROID cluster. WHAT IT IS MEASURED ON changed,
+# and the reason is the single most important thing to know about this cost.
+#
+# Originally the fingerprint was 32 arc-length samples of position and the two tool axes, encoded by
+# a VAE. That representation has heavily right-skewed marginals, so the cluster mean sits BELOW the
+# median on every physical axis and minimizing the distance walks toward the BLAND end of the human
+# distribution. Measured over all 45,741 DROID strokes, log maha^2 correlates POSITIVELY with tilt
+# (+0.39), tilt range (+0.43), total rotation (+0.37) and curvature (+0.29), monotonically by
+# decile: the old cost's target is a stroke that moves and turns less than a typical human. The
+# 1_pp_toys_plate_vae_stroke_ee dataset confirms it -- it landed at tilt_med 10.47 deg against that
+# centre's 10.89, and against DROID's median of 13.9.
+#
+# ee_manifold.pt replaces the fingerprint with 22 arc-length INVARIANTS (wander, tilt statistics,
+# curvature, roll fraction, ...), each pushed through DROID's own empirical CDF into a standard
+# normal before a single Gaussian is fitted. Making the marginals symmetric makes the cluster mean
+# the MEDIAN human, so the cost's argmin is now the motion we actually want; fit_manifold.py asserts
+# that (worst deviation 0.003 IQR over all 22). It also removes the need for planner negatives: a
+# VAE trained on DROID alone scored planner segments MORE typical than humans (7.5 against 8.5,
+# AUC 0.41), which is why vae_ee/train.py needed a separation hinge, whereas in this representation
+# -- fitted on DROID alone, no negatives anywhere -- held-out human teleop sits at 12.1 and planner
+# segments at 24.7 against a DROID median of 15.5.
 #
 # UNIT MISMATCH, and what to do about it. The DROID fingerprints are built on whole STROKES --
 # gripper event to gripper event -- while this cost scores whatever cuRobo hands it, which under
@@ -60,8 +75,13 @@ from .cost_base import CostBase, CostConfig
 
 # .../tamp-vla/curobo/src/curobo/rollout/cost/ee_manifold_cost.py -> parents[5] == tamp-vla
 _REPO_ROOT = Path(__file__).resolve().parents[5]
+# ee_manifold.pt is the INVARIANT manifold (vae_ee/fit_manifold.py): DROID-only, no negatives, and
+# its argmin is DROID's per-quantity median. The older vae_ee.pt is a hinge-trained VAE whose argmin
+# is the BLAND end of the human distribution -- minimizing it makes motion less human, measurably
+# (see vae_ee/invariants.py). Point VAE_EE_CKPT or the ee_vae_path override at vae_ee.pt to get the
+# old behaviour back; both formats load.
 DEFAULT_EE_MANIFOLD_CKPT = os.environ.get(
-    "VAE_EE_CKPT", str(_REPO_ROOT / "vae_ee" / "checkpoints" / "vae_ee.pt")
+    "VAE_EE_CKPT", str(_REPO_ROOT / "vae_ee" / "checkpoints" / "ee_manifold.pt")
 )
 
 # The fingerprint builder is imported rather than replicated: it is the one piece that MUST agree
@@ -71,6 +91,9 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 try:
     from vae_ee.features import N_FEATURES, apply_tool_offset, ee_features, quat_to_matrix
+    from vae_ee.invariants import (
+        gaussianize, invariants_from_features, maha2 as _inv_maha2, support_weight,
+    )
 except ImportError as exc:  # pragma: no cover - configuration error, not a runtime path
     raise ImportError(
         f"ee_manifold_cost needs tamp-vla/vae_ee/features.py (looked under {_REPO_ROOT}). "
@@ -107,10 +130,37 @@ def load_ee_manifold(checkpoint_path: str, tensor_args: TensorDeviceType):
         return _PACK_CACHE[key]
 
     blob = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+
+    def _t(x, shape=None):
+        t = torch.as_tensor(np.asarray(x), device=tensor_args.device, dtype=tensor_args.dtype)
+        return t.view(*shape) if shape is not None else t
+
+    if blob.get("kind") == "ee_manifold_invariants_v1":
+        # Invariant manifold: no network, just a monotone per-quantity transform and one Gaussian.
+        gi = list(blob["grasp_idx"])
+        pack = {
+            "format": "invariants",
+            "knots_q": _t(blob["knots_q"]),
+            "knots_z": _t(blob["knots_z"]),
+            "mean": _t(blob["mean"]),
+            "prec": _t(blob["prec"]),
+            "prec_grasp": _t(blob["prec_grasp"]),
+            "grasp_idx": gi,
+            "tool_offset_z": float(blob.get("tool_offset_z", 0.15)),
+            "tool_roll": float(blob.get("tool_roll", np.pi / 2)),
+            # The slack gate uses the CONDITIONAL median, because the conditional is what the cost
+            # charges. Gating on the joint would include the grasp-determined floor, which trajopt
+            # cannot pay off -- the gate would never open and the pull would never stop.
+            "droid_maha2_median": float(blob["droid_cond_median"]),
+            "droid_maha2_p90": float(blob["droid_cond_p90"]),
+        }
+        _PACK_CACHE[key] = pack
+        return pack
+
     if "droid_latent_mean" not in blob:
         raise KeyError(
-            f"{checkpoint_path} has no DROID latent stats; rebuild it with vae_ee/train.py "
-            "(it bakes them in via droid_latent_stats)."
+            f"{checkpoint_path} is neither an invariant manifold (vae_ee/fit_manifold.py) nor a "
+            "VAE checkpoint with baked DROID latent stats (vae_ee/train.py)."
         )
     n_feat, d = int(blob["n_feat"]), int(blob["latent"])
     if n_feat != N_FEATURES:
@@ -126,11 +176,8 @@ def load_ee_manifold(checkpoint_path: str, tensor_args: TensorDeviceType):
     for p in model.parameters():
         p.requires_grad_(False)
 
-    def _t(x, shape=None):
-        t = torch.as_tensor(np.asarray(x), device=tensor_args.device, dtype=tensor_args.dtype)
-        return t.view(*shape) if shape is not None else t
-
     pack = {
+        "format": "vae",
         "model": model,
         "feat_mu": _t(blob["feat_mu"], (1, n_feat)),
         "feat_sd": _t(blob["feat_sd"], (1, n_feat)).clamp(min=1e-4),
@@ -139,6 +186,7 @@ def load_ee_manifold(checkpoint_path: str, tensor_args: TensorDeviceType):
         "tool_offset_z": float(blob.get("tool_offset_z", 0.15)),
         "tool_roll": float(blob.get("tool_roll", np.pi / 2)),
         "droid_maha2_median": float(blob.get("droid_maha2_median", 0.0)),
+        "droid_maha2_p90": float(blob.get("droid_maha2_p90", 0.0)),
     }
     _PACK_CACHE[key] = pack
     return pack
@@ -160,6 +208,19 @@ def segment_maha2(
     if not already_tool_frame:
         ee_pos, rot = apply_tool_offset(ee_pos, rot, pack["tool_offset_z"], pack["tool_roll"])
     feats = ee_features(ee_pos, rot)                                   # [batch, N_FEATURES]
+
+    if pack["format"] == "invariants":
+        z = gaussianize(invariants_from_features(feats), pack["knots_q"], pack["knots_z"])
+        joint = _inv_maha2(z, pack["mean"], pack["prec"])
+        gi = pack["grasp_idx"]
+        # Subtract the grasp-determined marginal. For a Gaussian that marginal is exactly the
+        # minimum of the joint distance over everything trajopt CAN move, so the remainder is the
+        # part of the score a trajectory is actually able to pay off -- itself a Mahalanobis
+        # distance, of the free block under its conditional covariance.
+        floor = _inv_maha2(z[:, gi], pack["mean"][:, gi], pack["prec_grasp"])
+        # Zero outside the support the manifold was fitted on (see invariants.support_weight).
+        return (joint - floor) * support_weight(feats)
+
     x = (feats - pack["feat_mu"]) / pack["feat_sd"]
     dz = pack["model"].encode_mu(x) - pack["droid_mean"]               # [batch, d]
     return (dz @ pack["droid_prec"] * dz).sum(-1)
@@ -168,11 +229,19 @@ def segment_maha2(
 @dataclass
 class EeManifoldCostConfig(CostConfig):
     checkpoint_path: str = DEFAULT_EE_MANIFOLD_CKPT
-    # Subtract the DROID population's own median maha^2 and clamp at zero, so a segment that is
-    # already as DROID-like as a typical human stroke costs nothing and the optimizer stops
-    # pushing. Without this the cost keeps pulling toward the cluster CENTRE, which is a place no
-    # real stroke sits -- it would collapse every segment onto the mean human trajectory and
-    # destroy exactly the diversity the DROID manifold is supposed to supply.
+    # Subtract the DROID population's own median and clamp at zero, so a segment that is already
+    # as DROID-like as a typical human stroke costs nothing and the optimizer stops pushing. This
+    # is what preserves spread: without it every segment is dragged to one point.
+    #
+    # With the invariant manifold the gate is on the CONDITIONAL median, and that distinction is
+    # what makes the gate reachable. The grasp-determined block (tilt at each end, net rotation,
+    # roll fraction) is a floor no trajectory can pay off -- it is set by the M2T2 grasp set and the
+    # fixed tool-axis approach offset, upstream of trajopt -- and it is large: 12.7 for planner
+    # segments against a DROID median joint distance of 19.6. Gating on the joint would therefore
+    # keep the gate shut forever and flatten the spread no matter how good the path became, which
+    # is exactly what happened in 1_pp_toys_plate_vae_stroke_ee (every measured IQR narrower than
+    # DROID's, and arc/chord's lower quartile pushed from 1.25 to 1.63 -- the straight strokes
+    # disappeared entirely).
     slack: bool = True
     # Extra multiplier on the slack threshold (1.0 = the baked DROID median).
     slack_scale: float = 1.0
