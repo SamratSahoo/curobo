@@ -65,7 +65,7 @@ class WorldMeshCollision(WorldPrimitiveCollision):
         self._mesh_tensor_list = None
         self._env_mesh_names = None
         self._wp_device = wp.torch.device_from_torch(self.tensor_args.device)
-        self._wp_mesh_cache = {}  # stores warp meshes across environments
+        self._wp_mesh_cache = {}  # stores warp meshes across environments, keyed by (env_idx, name)
 
         super().__init__(config)
 
@@ -105,7 +105,7 @@ class WorldMeshCollision(WorldPrimitiveCollision):
                 self._create_mesh_cache(max_nmesh)
 
             # load all meshes as a batch:
-            name_list, w_mid, w_inv_pose = self._load_batch_mesh_to_warp(world_model.mesh)
+            name_list, w_mid, w_inv_pose = self._load_batch_mesh_to_warp(world_model.mesh, env_idx)
             self._mesh_tensor_list[0][env_idx, :max_nmesh] = w_mid
             self._mesh_tensor_list[1][env_idx, :max_nmesh, :7] = w_inv_pose
             self._mesh_tensor_list[2][env_idx, :max_nmesh] = 1
@@ -155,39 +155,38 @@ class WorldMeshCollision(WorldPrimitiveCollision):
             new_mesh = wp.Mesh(points=v, indices=f)
         return WarpMeshData(mesh.name, new_mesh.id, v, f, new_mesh)
 
-    def _load_mesh_into_cache(self, mesh: Mesh) -> WarpMeshData:
+    def _load_mesh_into_cache(self, mesh: Mesh, env_idx: int = 0) -> WarpMeshData:
         """Load cuRobo mesh into cache.
 
         Args:
             mesh: mesh instance to load.
+            env_idx: environment index the mesh is loaded into (part of the cache key).
 
         Returns:
             loaded mesh data.
         """
-        if mesh.name in self._wp_mesh_cache:
-            log_warn("Object already in warp cache, overwriting")
-            del self._wp_mesh_cache[mesh.name]
+        # IMPORTANT!!! Unlike upstream cuRobo we do NOT re-use a cached warp mesh by name: perception
+        # rebuilds meshes between runs, so a same-named mesh may have new geometry and must be re-uploaded.
+        #
+        # The cache key MUST include env_idx: batched (n_envs>=2) builds load the same obstacle NAMES
+        # into every environment. With a name-only key, loading env i would `del` (and GPU-free) env
+        # j<i's warp mesh while env j still references its mesh id in _mesh_tensor_list, and the
+        # collision kernel then dereferences a freed wp.Mesh -> non-deterministic CUDA illegal memory
+        # access (this was the scene-6 batched-planning crash).
+        cache_key = (env_idx, mesh.name)
+        if cache_key in self._wp_mesh_cache:
+            log_warn("Object already in warp cache for this env, overwriting")
+            del self._wp_mesh_cache[cache_key]
 
-        self._wp_mesh_cache[mesh.name] = self._load_mesh_to_warp(mesh)
+        self._wp_mesh_cache[cache_key] = self._load_mesh_to_warp(mesh)
+        return self._wp_mesh_cache[cache_key]
 
-        # IMPORTANT!!! The previous code here would re-use the mesh already loaded into warp.
-        # However, this assumes that the mesh has not changed, which it may have between successive
-        # runs where perception systems might move obstacles around. We **should not** cache the
-        # meshes for this use case.
-
-        # if mesh.name not in self._wp_mesh_cache:
-        #     # load mesh into cache:
-        #     self._wp_mesh_cache[mesh.name] = self._load_mesh_to_warp(mesh)
-        #     # return self._wp_mesh_cache[mesh.name]
-        # else:
-        #     log_warn("Object already in warp cache, using existing instance for: " + mesh.name)
-        return self._wp_mesh_cache[mesh.name]
-
-    def _load_batch_mesh_to_warp(self, mesh_list: List[Mesh]) -> List:
+    def _load_batch_mesh_to_warp(self, mesh_list: List[Mesh], env_idx: int = 0) -> List:
         """Load multiple meshes into warp.
 
         Args:
             mesh_list: List of meshes to load.
+            env_idx: environment index the meshes are loaded into (part of the warp cache key).
 
         Returns:
             List of mesh names, mesh ids, and inverse poses.
@@ -197,7 +196,7 @@ class WorldMeshCollision(WorldPrimitiveCollision):
         pose_list = []
         id_list = torch.zeros((len(mesh_list)), device=self.tensor_args.device, dtype=torch.int64)
         for i, m_idx in enumerate(mesh_list):
-            m_data = self._load_mesh_into_cache(m_idx)
+            m_data = self._load_mesh_into_cache(m_idx, env_idx)
             pose_list.append(m_idx.pose)
 
             id_list[i] = m_data.m_id
@@ -220,7 +219,7 @@ class WorldMeshCollision(WorldPrimitiveCollision):
             )
             return
 
-        wp_mesh_data = self._load_mesh_into_cache(new_mesh)
+        wp_mesh_data = self._load_mesh_into_cache(new_mesh, env_idx)
 
         # get mesh pose:
         w_obj_pose = Pose.from_list(new_mesh.pose, self.tensor_args)
