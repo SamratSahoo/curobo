@@ -97,6 +97,17 @@ cost:
     n_joints: 7
     huber_delta: 0.05
 
+  # End-effector POSE manifold cost (see cost/ee_manifold_cost.py). Unlike the two costs above, this
+  # one IS meant to be active in the particle phase as well as the gradient phase. MPPI samples a
+  # population of trajectories and reweights it, so a cost here gets a vote on WHICH candidate
+  # survives rather than only bending the winner; that is the difference between the cost refining a
+  # trajectory and the cost helping choose it. tiptop's `ee_manifold_particle` override (default on)
+  # is what fills this weight in -- see motion_planning.apply_particle_cost_overrides.
+  ee_manifold_cfg:
+    weight: 0.0
+    slack: True
+    slack_scale: 1.0
+
 
 
 

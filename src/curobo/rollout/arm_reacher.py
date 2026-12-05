@@ -26,6 +26,7 @@ from curobo.rollout.cost.uniform_velocity_cost import UniformVelocityCost
 from curobo.rollout.cost.vae_manifold_cost import VaeManifoldCost, VaeManifoldCostConfig
 from curobo.rollout.cost.rnd_novelty_cost import RndNoveltyCost, RndNoveltyCostConfig
 from curobo.rollout.cost.joint_density_cost import JointDensityCost, JointDensityCostConfig
+from curobo.rollout.cost.ee_manifold_cost import EeManifoldCost, EeManifoldCostConfig
 from curobo.rollout.cost.zero_cost import ZeroCost
 from curobo.rollout.dynamics_model.kinematic_model import KinematicModelState
 from curobo.rollout.rollout_base import Goal, RolloutMetrics
@@ -98,6 +99,7 @@ class ArmReacherCostConfig(ArmCostConfig):
     vae_manifold_cfg: Optional[VaeManifoldCostConfig] = None
     rnd_novelty_cfg: Optional[RndNoveltyCostConfig] = None
     joint_density_cfg: Optional[JointDensityCostConfig] = None
+    ee_manifold_cfg: Optional[EeManifoldCostConfig] = None
 
     @staticmethod
     def _get_base_keys():
@@ -115,6 +117,7 @@ class ArmReacherCostConfig(ArmCostConfig):
             "vae_manifold_cfg": VaeManifoldCostConfig,
             "rnd_novelty_cfg": RndNoveltyCostConfig,
             "joint_density_cfg": JointDensityCostConfig,
+            "ee_manifold_cfg": EeManifoldCostConfig,
         }
         new_k.update(base_k)
         return new_k
@@ -245,6 +248,9 @@ class ArmReacher(ArmBase, ArmReacherConfig):
 
         if self.cost_cfg.joint_density_cfg is not None:
             self.joint_density_cost = JointDensityCost(self.cost_cfg.joint_density_cfg)
+
+        if self.cost_cfg.ee_manifold_cfg is not None:
+            self.ee_manifold_cost = EeManifoldCost(self.cost_cfg.ee_manifold_cfg)
 
         self.z_tensor = torch.tensor(
             0, device=self.tensor_args.device, dtype=self.tensor_args.dtype
@@ -389,6 +395,14 @@ class ArmReacher(ArmBase, ArmReacherConfig):
         ):
             joint_density = self.joint_density_cost.forward(state_batch.position)
             cost_list.append(joint_density)
+        if (
+            self.cost_cfg.ee_manifold_cfg is not None
+            and self.ee_manifold_cost.enabled
+        ):
+            # Operates on the END-EFFECTOR pose path rather than joint space, so it is the one
+            # manifold cost whose gradient reaches the waypoints through the kinematics.
+            ee_manifold = self.ee_manifold_cost.forward(ee_pos_batch, ee_quat_batch)
+            cost_list.append(ee_manifold)
         with profiler.record_function("cat_sum"):
             if self.sum_horizon:
                 cost = cat_sum_horizon_reacher(cost_list)
